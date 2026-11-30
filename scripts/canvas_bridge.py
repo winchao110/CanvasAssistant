@@ -217,10 +217,23 @@ def lint_prompts(board, lang="zh"):
     ⑤ 拆段拆镜最小粒度：短台词 / 微动作不许单独成段，微表情不许一镜一句（2026-11-27）；
     ⑥ 语速容量（2026-11-27 用户钦定）：正常叙事 3～4 字/秒（按 3.5 排）、吵架急促 4.5～5 字/秒；
        超过 5 字/秒 = 塞不下听不清，低于 2 字/秒 = 墨迹拖沓（先并段）；
-    ⑦ 景别点名（2026-11-27 用户要求）：`[Shot N]` 开头的景别 / 入镜范围句必须带 `<Subject N>` 或人名，
-       不许只写「正面近景，胸口以上入镜」——不说清是谁，模型只能自己挑一张脸。
+    ⑦ 景别点名（2026-11-27 用户要求；2026-11-30 改口径）：`[Shot N]` 开头的景别 / 入镜范围句必须带
+       `S<编号>+名字`（如 `S1王伯当`）或 `<Subject N>` 或角色名，不许只写「正面近景，胸口以上入镜」。
     ⑧ 风格句（2026-11-27 用户要求）：`retention_analysis` 首句必须有风格句；用户填了画风就照抄，
        用户没填就写实默认「真人实拍电影质感」，不许自己改成二次元 / 国漫 / 三渲二。
+    ⑨ 禁代词（2026-11-30 用户要求）：`[Shot N]` 里不许用「他 / 她 / 对方 / 对面人物 / 这人 / 那人」指人，
+       一律写死 `S编号+名字`（如 `S2吕骁脸色骤变，S2吕骁右手往身侧一收`）——代词是模型混淆人物的头号原因。
+       台词行不查（台词里的「他」是角色在说话）。
+    ⑩ 台词与 says: 同行（2026-11-30 12:20 用户钦定）：`S1王伯当 says:<d>[Chinese]台词</d>`，
+       ` says:` 后面直接跟 `<d>…</d>`，不许在 `says:` 后换行、不许把台词另起一段。
+    ⑪ 镜头之间空一行（2026-11-30 12:20 用户钦定）：`[Shot N]` 与 `[Shot N]` 之间必须有一个空行，
+       一镜一段；`detailed_description:` 后面不许空行（第一个字就得是 `[Shot`）。
+    ⑫ 一段最多 4 个 Shot（2026-11-30 用户钦定）：第 5 镜就算多，先并镜，并完还超才按语速上限拆段。
+    ⑬ 同一人连说不拆镜（2026-11-30 用户钦定）：同一人连续台词合计 ≤30 字必须写在同一镜，
+       中间不许插别人镜头 / 别人动作；别人的反应镜只放在他说完之后（超 30 字才许换镜）。
+    ⑭ 无台词镜静音闸（2026-11-30 用户钦定）：没有 `says:` / `<d>` 的 `[Shot N]`，句末必须原样挂
+       `【Important: NO dialogue in this shot, mouth closed, no lip movement, do NOT repeat previous line】`；
+       有台词的镜不许挂；写法必须一字不改。
     只报不改，提示词归 AI 按 SKILL.md 阶段 C 重写。
     """
     bad = []
@@ -231,7 +244,10 @@ def lint_prompts(board, lang="zh"):
         for key in ("promptZh", "prompt"):
             txt = seg.get(key) or ""
             for line in txt.splitlines():
-                is_dialogue = "<d>" in line.lower()
+                # 2026-11-30：台词改成与 says: 同行后，一行里既有描述也有 <d>台词</d>。
+                # 检查时把 <d>…</d> 挖掉再判断，别把整行当台词跳过（否则时间码 / 跨段指代查不到）。
+                text_only = re.sub(r"<d>.*?</d>", "", line, flags=re.S | re.I)
+                is_dialogue = not text_only.strip()
                 if "<subject" in line.lower():
                     hit = [w for w in BANNED_SUBJECT_WORDS if w in line]
                     if hit and ("<picture" in line.lower() or "参考图" in line):
@@ -243,25 +259,25 @@ def lint_prompts(board, lang="zh"):
                                        % (sid, key, max(pics), nref))
                 if is_dialogue:
                     continue
-                if TAIL_BLOCK_RE.match(line):
+                if TAIL_BLOCK_RE.match(text_only):
                     bad.append("%s/%s：还有 %s 尾块（新规范已取消，禁止项并进 detailed_description 首句）"
-                               % (sid, key, line.strip()[:40]))
-                if "[shot" in line.lower():
-                    mt = TIMECODE_RE.search(line)
+                               % (sid, key, text_only.strip()[:40]))
+                if "[shot" in text_only.lower():
+                    mt = TIMECODE_RE.search(text_only)
                     if mt:
                         bad.append("%s/%s：[Shot] 里写了时长「%s」（Shot 内不许写时间码）"
                                    % (sid, key, mt.group(0)))
                 if key == "promptZh":
-                    hit = [w for w in CARRIER_ZH if w in line]
+                    hit = [w for w in CARRIER_ZH if w in text_only]
                 else:
-                    low = line.lower()
+                    low = text_only.lower()
                     hit = [w for w in CARRIER_EN if w in low]
                 if hit:
                     bad.append("%s/%s：跨段指代「%s」（每段独立，开场站位必须重写）"
                                % (sid, key, "、".join(hit)))
             # ④ 中文正文送模型：台词仍要英文说话人标签，不能写成「某某说：」
             if "<d>" in txt.lower() and "says:" not in txt.lower():
-                bad.append("%s/%s：有台词但没有英文说话人标签（写 `<Subject N> (SN) says:` 再接 "
+                bad.append("%s/%s：有台词但没有英文说话人标签（写 `S1王伯当 says:` 再接 "
                            "`<d>[Chinese]…</d>`，别写「某某说：」）" % (sid, key))
 
     # ④ 五块式结构（2026-11-27 晚用户要求）：块名/顺序固定，detailed_description 一上去就是 [Shot
@@ -285,6 +301,26 @@ def lint_prompts(board, lang="zh"):
         if seen != list(REQUIRED_BLOCKS):
             bad.append("%s：五块顺序不对（实际 %s）"
                        % (sid, " → ".join(b.rstrip(":") for b in seen)))
+        # ⑩ 台词与 says: 同行（2026-11-30 12:20 用户钦定）：旧写法是 `says:` 结尾换行、
+        #    下一行才写 `<d>[Chinese]…</d>`，用户要求并到同一行：`S1王伯当 says:<d>[Chinese]台词</d>`。
+        # ⑪ 镜头之间空一行（2026-11-30 12:20 用户钦定）：`[Shot N]` 两两之间必须有空行，
+        #    `detailed_description:` 后面也不许多空一行（第一个字就得是 `[Shot`）。
+        raw_dd = blocks["detailed_description:"]
+        if raw_dd and not raw_dd[0].strip():
+            bad.append("%s：detailed_description 后面多了空行（第一个字就得是 `[Shot`）" % sid)
+        prev_shot = None
+        for i, ln in enumerate(raw_dd):
+            low_ln = ln.lower()
+            if "<d>" in low_ln:
+                pos = low_ln.index("<d>")
+                if "says:" not in low_ln[:pos]:
+                    bad.append("%s：台词另起了一行「%s…」——`says:` 后面直接跟 `<d>[Chinese]…</d>`，"
+                               "同一个行内，不许换行" % (sid, ln.strip()[:40]))
+            if ln.strip().lower().startswith("[shot"):
+                if prev_shot is not None and i - prev_shot == 1:
+                    bad.append("%s：两镜紧贴（第 %d 行后没空行）——一镜一段，`[Shot N]` 之间空一行"
+                               % (sid, prev_shot + 1))
+                prev_shot = i
         shots = [l.strip() for l in blocks["detailed_description:"] if l.strip()]
         if not shots or not shots[0].lower().startswith("[shot"):
             bad.append("%s：detailed_description 第一行不是 [Shot N]"
@@ -313,7 +349,8 @@ def lint_prompts(board, lang="zh"):
         if "说话人" not in subj and "speaker" not in subj_low:
             bad.append("%s：subject_definitions 没写说话人（每条人物要写「S1是说话人…固定音色：…」"
                        "或「S2不是说话人，无台词」）" % sid)
-        spk = sorted(set(re.findall(r"\((S\d+)\)\s*says:", txt)))
+        spk = sorted(set(re.findall(r"\((S\d+)\)\s*says:", txt))
+                     | set(re.findall(r"(?<![A-Za-z0-9])(S\d+)\s*[^\s，。；]{0,12}\s*says:", txt)))
         if spk and "音色" not in subj and "voice" not in subj_low:
             bad.append("%s：有台词但 subject_definitions 里没有固定音色句（说话人条必须带）" % sid)
         for word in ("fully_preserved", "continuity_in"):
@@ -342,6 +379,72 @@ def lint_prompts(board, lang="zh"):
                 bad.append("%s：镜头切碎了（%d 镜 / %d 秒，平均 %.1f 秒/镜）——"
                            "微表情 / 眼神 / 小动作并进同一镜，别一镜一句" % (sid, len(real_shots), sec, avg))
 
+        # ⑫ 一段最多 4 个 Shot（2026-11-30 用户钦定）：第 5 镜就是剧情没压缩，先并镜再谈拆段。
+        # ⑬ 同一人连说不拆镜（2026-11-30 用户钦定）：同一人连续台词 ≤30 字必须挤进同一镜，
+        #    中间不许插别人镜头（反打对方反应 / 别人动作都不行）；别人的反应镜只放在他说完之后。
+        if len(real_shots) > 4:
+            bad.append("%s：一段 %d 个 Shot（上限 4）——先把同一人的连续台词并进一镜，"
+                       "并完还超就说明这段该按语速上限拆段，不许靠加镜把一句话摊开"
+                       % (sid, len(real_shots)))
+        shot_spk = {}
+        for idx, line in enumerate(real_shots):
+            mm = re.search(r"(?<![A-Za-z0-9])(S\d+)[^，。；,;:：]{0,14}says:", line)
+            if not mm:
+                continue
+            d = "".join(re.findall(r"<d>\s*\[Chinese\](.*?)</d>", line, re.S))
+            # 只数字，不算标点：用户说的「30 字以内」指台词字数
+            n = len(re.sub(r"[\s，。！？、；：,.!?;:\"'“”‘’…—\-（）()]", "", d))
+            shot_spk[idx] = (mm.group(1), n)
+        # 1) 同一人连说被切到相邻两镜（中间没人插话）——30 字以内必须并成一镜
+        for idx in sorted(shot_spk):
+            if idx + 1 not in shot_spk:
+                continue
+            spk, n1 = shot_spk[idx]
+            spk2, n2 = shot_spk[idx + 1]
+            if spk != spk2:
+                continue
+            if n1 + n2 <= 30:
+                bad.append("%s：%s 连说 %d 字被切成相邻两镜（第 %d、%d 镜）——同一人 30 字以内"
+                           "必须写在同一个 [Shot N] 里，一口气说完，不要为换角度切镜"
+                           % (sid, spk, n1 + n2, idx + 1, idx + 2))
+        # 2) 同一人说话中间夹了无台词的镜（对方的反打反应 / 别人的动作）——不许插
+        by_spk = {}
+        for idx, (spk, _n) in shot_spk.items():
+            by_spk.setdefault(spk, []).append(idx)
+        for spk, idxs in by_spk.items():
+            idxs.sort()
+            for a, b in zip(idxs, idxs[1:]):
+                if b - a <= 1:
+                    continue
+                silent = [i for i in range(a + 1, b) if i not in shot_spk]
+                if silent:
+                    bad.append("%s：%s 说话中间夹了无台词的镜（第 %d–%d 镜之间的第 %s 镜）——"
+                               "一人连说不插他人动作 / 反应镜，别人的反应只放在他说完之后"
+                               % (sid, spk, a + 1, b + 1,
+                                  "、".join(str(i + 1) for i in silent)))
+                    break
+
+        # ⑭ 无台词镜句末静音闸（2026-11-30 用户钦定）：没有 `says:` / `<d>` 的镜，句末必须原样挂
+        #    【Important: NO dialogue in this shot, mouth closed, no lip movement, do NOT repeat previous line】；
+        #    有台词的镜一律不许挂（两样同时出现就是写错）。写法必须一字不改，便于模型识别。
+        for line in real_shots:
+            low = line.lower()
+            has_dlg = ("says:" in low) or ("<d>" in low)
+            has_gate = NO_DLG_GATE_KEY in low
+            try:
+                no = int(re.match(r"\s*\[shot\s*(\d+)\]", line, re.I).group(1))
+            except Exception:
+                no = 0
+            if has_dlg and has_gate:
+                bad.append("%s：第 %d 镜有台词却挂了静音闸——有台词的镜不许加，会跟台词打架"
+                           % (sid, no))
+            elif not has_dlg and not has_gate:
+                bad.append("%s：第 %d 镜没有台词，句末缺静音闸——原样补上 `%s`"
+                           % (sid, no, NO_DLG_GATE))
+            elif has_gate and NO_DLG_GATE not in line:
+                bad.append("%s：第 %d 镜的静音闸写法不一致——原样照抄 `%s`（全角【】、大小写照抄）"
+                           % (sid, no, NO_DLG_GATE))
+
         # ⑥ 语速（2026-11-27 用户钦定）：正常叙事 3～4 字/秒（按 3.5 排），吵架 / 急促 4.5～5 字/秒。
         #    超出 5 字/秒 = 塞不下（观众听不清）；低于 2 字/秒 = 拉长空等（墨迹拖沓，先并段）。
         if dlg_len and sec:
@@ -355,18 +458,28 @@ def lint_prompts(board, lang="zh"):
                            "墨迹拖沓，先把相邻短段并进来 / 补台词，别靠拉长时间空等"
                            % (sid, dlg_len, sec, rate))
 
-        # ⑦ 景别必须点名主体（2026-11-27 用户要求）：写「正面近景，胸口以上入镜」而不说是谁，
-        #    等于把「挑哪张脸」交给模型。景别 / 入镜范围句里必须有 <Subject N> 或人名。
+        # ⑦ 景别必须点名主体（2026-11-27 用户要求；2026-11-30 改口径为「S编号+名字」）：
+        #    写「正面近景，胸口以上入镜」而不说是谁，等于把「挑哪张脸」交给模型。
+        #    景别 / 入镜范围句里必须有 S<编号>[名字]、<Subject N> 或角色名。
+        # ⑨ 禁代词（2026-11-30 用户要求）：[Shot] 里不许用「他 / 她 / 对方」指人，必须写死 S编号+名字，
+        #    否则模型会把人物搅在一起。台词行由上面的 is_dialogue 跳过。
+        PRONOUN_RE = re.compile(r"(?<![其吉任排])[他她]|对方|对面人物|这人|那人")
         for line in real_shots:
             body = re.sub(r"^\[shot\s*\d+\]\s*", "", line.strip(), flags=re.I)
             head = "，".join(re.split(r"[，。；,;]", body)[:3])
+            if any(w in body for w in ("says:",)):
+                body = body.split("says:")[0]
+            m_pr = PRONOUN_RE.search(body)
+            if m_pr:
+                bad.append("%s：Shot 里用了代词「%s」指人——一律写死 S编号+名字（如 S2吕骁），"
+                           "代词会让模型混淆人物" % (sid, m_pr.group(0)))
             if not any(w in head.lower() for w in SHOT_SIZE_WORDS):
                 continue
-            has_sub = re.search(r"<Subject\s*\d+>", head, re.I)
+            has_sub = re.search(r"(?:^|[^A-Za-z0-9])S\d+", head) or re.search(r"<Subject\s*\d+>", head, re.I)
             has_name = any(nm and nm in head for nm in NAMES)
             if not (has_sub or has_name):
                 bad.append("%s：Shot 开头没写是谁（「%s」）——景别 / 入镜范围必须点名 "
-                           "<Subject N> 或人名，不许只写「胸口以上入镜」" % (sid, head[:44]))
+                           "S编号+名字（如 S1王伯当），不许只写「胸口以上入镜」" % (sid, head[:44]))
     return bad
 
 
@@ -376,10 +489,16 @@ def lint_prompts(board, lang="zh"):
 KIND_ORDER = {"character": 0, "scene": 1, "prop": 2}
 
 # 2026-11-27 晚用户要求：输出结构改为五块（subject_definitions 恢复，summary 取消）
-# 2026-11-27 用户要求：景别句必须点名主体（<Subject N> 或人名），不许只写「胸口以上入镜」
+# 2026-11-27 用户要求：景别句必须点名主体，不许只写「胸口以上入镜」
+# 2026-11-30 用户改口径：主体写法固定为「S编号+名字」（如 S1王伯当），并禁代词
 SHOT_SIZE_WORDS = ("近景", "特写", "中景", "过肩", "入镜", "close-up", "medium shot",
                    "wide shot", "two-shot", "over-the-shoulder")
 NAMES = []
+
+# 2026-11-30 用户钦定：没有台词的 [Shot N] 句末必须原样挂这句静音闸（中英两版都挂）
+NO_DLG_GATE = ("【Important: NO dialogue in this shot, mouth closed, "
+               "no lip movement, do NOT repeat previous line】")
+NO_DLG_GATE_KEY = "no dialogue in this shot"
 
 REQUIRED_BLOCKS = ("subject_definitions:", "retention_analysis:", "detailed_description:",
                    "overall_soundscape:", "non_diegetic_music:")
@@ -501,9 +620,10 @@ def build(board, addr):
     log("3b) H3 提示词自检（按设置语言 %s 那一版）" % vc["lang"])
     warns = lint_prompts(board, vc["lang"])
     if warns:
-        log("   [!] 有 %d 处 H3 提示词不合规（按 minimax-h3-prompt 改：有图写「外貌衣着形象严格参考图"
+        log("   [!] 有 %d 处 H3 提示词不合规（按 minimax-h3-prompt 改：Shot 里人物写「S编号+名字」如 S1王伯当、"
+            "禁「他/她/对方」指人、有图写「外貌衣着形象严格参考图"
             "<Picture N>」、删 Negative 尾块、Shot 不写时间码、每段重写开场站位、禁「仍然/依旧/如前」、"
-            "台词前留英文 `says:` 标签、音色写进 subject_definitions）：" % len(warns))
+            "台词前留 `S1王伯当 says:`、音色写进 subject_definitions）：" % len(warns))
         for w in warns[:8]:
             log("       " + w)
         if len(warns) > 8:
